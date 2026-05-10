@@ -1,0 +1,64 @@
+[package]
+name = "opencellid"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Rust client library for the OpenCellID API — sync and async clients with tracing, structured errors, and bounded I/O."
+license = "MIT OR Apache-2.0"
+authors = ["Evgenii Lepikhin <johnlepikhin@gmail.com>"]
+repository = "https://github.com/johnlepikhin/opencellid"
+homepage = "https://github.com/johnlepikhin/opencellid"
+documentation = "https://docs.rs/opencellid"
+readme = "README.md"
+keywords = ["opencellid", "cell-tower", "geolocation", "api-client"]
+categories = ["api-bindings", "network-programming"]
+exclude = [
+    "/.github/",
+    "/mcp_debug.log",
+    "/.claude/",
+]
+
+[features]
+default = ["async", "rustls-tls", "csv"]
+async = ["dep:tokio", "reqwest/json", "reqwest/multipart"]
+blocking = ["reqwest/blocking", "reqwest/json", "reqwest/multipart"]
+rustls-tls = ["reqwest/rustls-tls"]
+native-tls = ["reqwest/native-tls"]
+csv = ["dep:csv"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = { version = "1", optional = true }
+thiserror = "2"
+tokio = { version = "1", default-features = false, optional = true }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+proptest = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wiremock = "0.6"
+
+[[example]]
+name = "get_cell"
+required-features = ["async"]
+
+[[example]]
+name = "get_cell_blocking"
+required-features = ["blocking"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+format_push_string = "warn"
+needless_collect = "warn"
+clone_on_ref_ptr = "warn"
