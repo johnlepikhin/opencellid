@@ -1,6 +1,6 @@
 [package]
 name = "opencellid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Rust client library for the OpenCellID API — sync and async clients with tracing, structured errors, and bounded I/O."
@@ -20,7 +20,7 @@ exclude = [
 
 [features]
 default = ["async", "rustls-tls", "csv"]
-async = ["dep:tokio", "reqwest/json", "reqwest/multipart"]
+async = ["dep:tokio", "tokio/fs", "tokio/io-util", "reqwest/json", "reqwest/multipart"]
 blocking = ["reqwest/blocking", "reqwest/json", "reqwest/multipart"]
 rustls-tls = ["reqwest/rustls-tls"]
 native-tls = ["reqwest/native-tls"]
@@ -49,6 +49,10 @@ required-features = ["async"]
 [[example]]
 name = "get_cell_blocking"
 required-features = ["blocking"]
+
+[[example]]
+name = "download_dump"
+required-features = ["async"]
 
 [package.metadata.docs.rs]
 all-features = true

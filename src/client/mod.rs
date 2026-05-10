@@ -19,14 +19,38 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Maximum body size accepted by the OpenCellID upload endpoints (2 MiB).
 pub(crate) const MAX_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum response body the client will buffer. Acts as a defence against a
-/// malicious or misconfigured upstream returning unbounded data; OpenCellID's own
-/// answers fit comfortably under this.
+/// Maximum response body the client will buffer for non-dump endpoints. Acts
+/// as a defence against a malicious or misconfigured upstream returning
+/// unbounded data; OpenCellID's own answers fit comfortably under this.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Cap on `MeasurementsPayload::measurements.len()` enforced before
+/// serialising — prevents unbounded `Vec<u8>` allocation when a caller hands
+/// us a huge batch.
+pub(crate) const MAX_MEASUREMENTS_PER_UPLOAD: usize = 8_000;
+
+/// Default ceiling on dump downloads. Acts as a defence against a runaway
+/// upstream; user can override via [`ClientBuilder::max_dump_bytes`].
+pub(crate) const DEFAULT_MAX_DUMP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// How many bytes of the response head the dump path reads before deciding
+/// gzip vs JSON-error envelope. 8 KiB comfortably covers any plausible error
+/// body advertised by OpenCellID.
+pub(crate) const DOWNLOAD_SNIFF_BYTES: usize = 8 * 1024;
+
+/// Streaming buffer size for the blocking dump path.
+#[cfg(feature = "blocking")]
+pub(crate) const DUMP_READ_BUF_BYTES: usize = 64 * 1024;
 
 /// Default connect timeout — fail fast on unreachable hosts even if the overall
 /// request timeout is generous.
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Default per-request timeout for dump downloads (1 hour). The world export
+/// is hundreds of megabytes; the regular per-request `timeout` (30 s by
+/// default) would abort the body read mid-stream. Override via
+/// [`ClientBuilder::download_timeout`].
+const DEFAULT_DOWNLOAD_TIMEOUT_SECS: u64 = 60 * 60;
 
 /// Configuration shared by all client variants.
 ///
@@ -41,6 +65,8 @@ pub(crate) struct ClientConfig {
     pub api_key: Arc<str>,
     pub base_url: Url,
     pub timeout: Duration,
+    pub download_timeout: Duration,
+    pub max_dump_bytes: u64,
     pub user_agent: String,
 }
 
@@ -50,6 +76,8 @@ impl std::fmt::Debug for ClientConfig {
             .field("api_key", &"***")
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
+            .field("download_timeout", &self.download_timeout)
+            .field("max_dump_bytes", &self.max_dump_bytes)
             .field("user_agent", &self.user_agent)
             .finish()
     }
@@ -65,6 +93,8 @@ pub struct ClientBuilder {
     api_key: Option<String>,
     base_url: Option<Url>,
     timeout: Option<Duration>,
+    download_timeout: Option<Duration>,
+    max_dump_bytes: Option<u64>,
     user_agent: Option<String>,
 }
 
@@ -81,6 +111,8 @@ impl ClientBuilder {
             api_key: None,
             base_url: None,
             timeout: None,
+            download_timeout: None,
+            max_dump_bytes: None,
             user_agent: None,
         }
     }
@@ -108,9 +140,33 @@ impl ClientBuilder {
         Ok(self)
     }
 
-    /// Set the per-request timeout (applied to every HTTP call by reqwest).
+    /// Set the per-request timeout (applied to every HTTP call by reqwest
+    /// **except** dump downloads, which have their own timeout — see
+    /// [`Self::download_timeout`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Set the per-request timeout used for `download_dump` /
+    /// `download_dump_to_path` / `list_daily_diffs` (default: 1 hour).
+    ///
+    /// Because the world export is hundreds of megabytes and the regular
+    /// `timeout` would normally be tens of seconds, downloads use a separate,
+    /// generous budget. Bump this if you expect very slow connections, or
+    /// lower it if you only ever fetch country exports.
+    pub fn download_timeout(mut self, timeout: Duration) -> Self {
+        self.download_timeout = Some(timeout);
+        self
+    }
+
+    /// Override the defensive cap on dump body size (default: 5 GiB).
+    ///
+    /// `download_dump` and `download_dump_to_path` reject responses larger
+    /// than this. Useful in environments with limited disk where the world
+    /// export is undesirable.
+    pub fn max_dump_bytes(mut self, bytes: u64) -> Self {
+        self.max_dump_bytes = Some(bytes);
         self
     }
 
@@ -137,6 +193,10 @@ impl ClientBuilder {
             api_key: Arc::<str>::from(api_key),
             base_url,
             timeout: self.timeout.unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SECS)),
+            download_timeout: self
+                .download_timeout
+                .unwrap_or(Duration::from_secs(DEFAULT_DOWNLOAD_TIMEOUT_SECS)),
+            max_dump_bytes: self.max_dump_bytes.unwrap_or(DEFAULT_MAX_DUMP_BYTES),
             user_agent: self.user_agent.unwrap_or_else(|| DEFAULT_USER_AGENT.to_string()),
         })
     }

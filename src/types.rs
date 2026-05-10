@@ -422,6 +422,185 @@ impl MeasurementsPayload {
     }
 }
 
+/// What to download from the OpenCellID `/ocid/downloads` endpoint.
+///
+/// OpenCellID enforces a hard limit of **two downloads per file per token per
+/// day**. Plan accordingly.
+///
+/// # Examples
+///
+/// ```
+/// use opencellid::DumpKind;
+/// let kg = DumpKind::Country(437);
+/// let world = DumpKind::World;
+/// let diff = DumpKind::Daily { date_utc: "2026-05-10".into() };
+/// assert!(matches!(world, DumpKind::World));
+/// # let _ = (kg, diff);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DumpKind {
+    /// World-wide export (`type=full`, `file=cell_towers.csv.gz`). Hundreds of
+    /// MB. Contains cells observed in the past 18 months.
+    World,
+    /// Country export (`type=mcc`, `file=<MCC>.csv.gz`). E.g. `Country(437)`
+    /// for Kyrgyzstan.
+    Country(Mcc),
+    /// Daily differential (`type=diff`,
+    /// `file=OCID-diff-cell-export-<date_utc>-T000000.csv.gz`). `date_utc` is
+    /// `YYYY-MM-DD` in UTC.
+    Daily {
+        /// Date string in `YYYY-MM-DD` UTC.
+        date_utc: String,
+    },
+}
+
+impl DumpKind {
+    /// Construct a `DumpKind::Daily` after validating the date shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `date_utc` is not in `YYYY-MM-DD` form.
+    /// Calendar correctness (e.g. `2026-02-30`) is **not** verified here.
+    pub fn daily(date_utc: impl Into<String>) -> Result<Self> {
+        let date_utc = date_utc.into();
+        if !is_iso_date(&date_utc) {
+            return Err(Error::InvalidInput(format!(
+                "expected YYYY-MM-DD UTC date, got {date_utc:?}"
+            )));
+        }
+        Ok(Self::Daily { date_utc })
+    }
+
+    /// Wire-format `(type, file)` query-parameter pair for `/ocid/downloads`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidInput`] when [`DumpKind::Country`] holds an MCC outside
+    ///   the ITU-allocated range `200..=999`.
+    /// - [`Error::InvalidInput`] when [`DumpKind::Daily`] holds a malformed
+    ///   `date_utc` (only relevant if the variant was constructed without
+    ///   [`Self::daily`] — `#[non_exhaustive]` makes that hard from outside
+    ///   the crate, but callers inside the crate or in tests can still produce
+    ///   one).
+    pub fn type_and_file(&self) -> Result<(&'static str, String)> {
+        match self {
+            Self::World => Ok(("full", "cell_towers.csv.gz".to_string())),
+            Self::Country(mcc) => {
+                if !(200..=999).contains(mcc) {
+                    return Err(Error::InvalidInput(format!(
+                        "MCC {mcc} is outside the ITU range 200..=999"
+                    )));
+                }
+                Ok(("mcc", format!("{mcc}.csv.gz")))
+            }
+            Self::Daily { date_utc } => {
+                if !is_iso_date(date_utc) {
+                    return Err(Error::InvalidInput(format!(
+                        "expected YYYY-MM-DD UTC date, got {date_utc:?}"
+                    )));
+                }
+                Ok((
+                    "diff",
+                    format!("OCID-diff-cell-export-{date_utc}-T000000.csv.gz"),
+                ))
+            }
+        }
+    }
+}
+
+/// `YYYY-MM-DD` shape check — does not validate calendar correctness, only
+/// the ASCII shape OpenCellID expects.
+pub(crate) fn is_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 10
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() })
+}
+
+/// One row of a downloaded CSV dump.
+///
+/// **Note:** the dump CSV uses different column names from the API JSON.
+/// `mnc`/`lac`/`cell_id` here are wired to the dump's `net`/`area`/`cell`
+/// columns through serde renaming, so the Rust field names stay consistent
+/// with [`Cell`] / [`Measurement`] across the crate.
+#[cfg(feature = "csv")]
+#[cfg_attr(docsrs, doc(cfg(feature = "csv")))]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[non_exhaustive]
+pub struct DumpRow {
+    /// Radio access technology.
+    pub radio: Radio,
+    /// Mobile country code.
+    pub mcc: Mcc,
+    /// Mobile network code (`net` column on the wire).
+    #[serde(rename = "net")]
+    pub mnc: Mnc,
+    /// Location / tracking area code (`area` column on the wire).
+    #[serde(rename = "area")]
+    pub lac: Lac,
+    /// Cell identifier (`cell` column on the wire).
+    #[serde(rename = "cell")]
+    pub cell_id: CellId,
+    /// PSC (UMTS, 0..=511) / PCI (LTE, 0..=503), if present.
+    #[serde(default, deserialize_with = "deserialize_optional_u16")]
+    pub unit: Option<u16>,
+    /// Longitude.
+    pub lon: f64,
+    /// Latitude.
+    pub lat: f64,
+    /// Estimated coverage radius in meters.
+    pub range: u32,
+    /// Number of measurements aggregated into this row.
+    pub samples: u32,
+    /// `true` if the position is community-derived; `false` if operator-precise.
+    #[serde(deserialize_with = "deserialize_bool_from_int")]
+    pub changeable: bool,
+    /// Unix timestamp the row was first created on the server.
+    pub created: u64,
+    /// Unix timestamp of the latest update.
+    pub updated: u64,
+    /// Average signal strength.
+    #[serde(rename = "averageSignal", default)]
+    pub average_signal: i32,
+}
+
+#[cfg(feature = "csv")]
+fn deserialize_optional_u16<'de, D>(d: D) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(ref s)) if s.is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => s
+            .parse::<u16>()
+            .map(Some)
+            .map_err(|e| D::Error::custom(format!("expected u16, got {s:?}: {e}"))),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|x| u16::try_from(x).ok())
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("integer out of u16 range")),
+        Some(other) => Err(D::Error::custom(format!("expected u16, got {other}"))),
+    }
+}
+
+/// Metadata for one daily-differential file advertised on `/downloads.php`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct DumpListing {
+    /// Server-assigned filename, e.g.
+    /// `OCID-diff-cell-export-2026-05-10-T000000.csv.gz`.
+    pub filename: String,
+    /// Date portion of the filename in `YYYY-MM-DD` (UTC).
+    pub date_utc: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +702,78 @@ mod tests {
         assert_eq!(format_coordinate(1.0), "1");
         assert_eq!(format_coordinate(55.7558), "55.7558");
         assert_eq!(format_coordinate(-180.0), "-180");
+    }
+
+    #[test]
+    fn dump_kind_type_and_file() {
+        assert_eq!(
+            DumpKind::World.type_and_file().unwrap(),
+            ("full", "cell_towers.csv.gz".to_string())
+        );
+        assert_eq!(
+            DumpKind::Country(437).type_and_file().unwrap(),
+            ("mcc", "437.csv.gz".to_string())
+        );
+        assert_eq!(
+            DumpKind::Daily { date_utc: "2026-05-10".into() }.type_and_file().unwrap(),
+            ("diff", "OCID-diff-cell-export-2026-05-10-T000000.csv.gz".to_string())
+        );
+    }
+
+    #[test]
+    fn dump_kind_rejects_bad_date() {
+        for bad in ["2026/05/10", "2026-5-10", "garbage", "10-05-2026", "2026-05-10x"] {
+            let r = DumpKind::Daily { date_utc: bad.into() }.type_and_file();
+            assert!(r.is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn dump_row_deserializes_csv_record() {
+        let csv = "radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal\n\
+                   LTE,250,1,7,42,127,37.6,55.7,1000,12,1,1700000000,1700001000,-95\n";
+        let mut rdr = csv::ReaderBuilder::new()
+            .has_headers(true)
+            .from_reader(csv.as_bytes());
+        let row: DumpRow = rdr.deserialize().next().unwrap().unwrap();
+        assert_eq!(row.radio, Radio::Lte);
+        assert_eq!(row.mcc, 250);
+        assert_eq!(row.mnc, 1);
+        assert_eq!(row.lac, 7);
+        assert_eq!(row.cell_id, 42);
+        assert_eq!(row.unit, Some(127));
+        assert!(row.changeable);
+        assert_eq!(row.average_signal, -95);
+        assert_eq!(row.created, 1_700_000_000);
+        assert_eq!(row.updated, 1_700_001_000);
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn dump_row_handles_empty_unit() {
+        let csv = "radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal\n\
+                   GSM,262,2,801,86355,,13.2,52.5,902,1,1,1700000000,1700001000,0\n";
+        let mut rdr = csv::ReaderBuilder::new()
+            .has_headers(true)
+            .from_reader(csv.as_bytes());
+        let row: DumpRow = rdr.deserialize().next().unwrap().unwrap();
+        assert_eq!(row.unit, None);
+    }
+
+    #[test]
+    fn dump_kind_country_rejects_out_of_range_mcc() {
+        assert!(DumpKind::Country(0).type_and_file().is_err());
+        assert!(DumpKind::Country(199).type_and_file().is_err());
+        assert!(DumpKind::Country(200).type_and_file().is_ok());
+        assert!(DumpKind::Country(999).type_and_file().is_ok());
+    }
+
+    #[test]
+    fn dump_kind_daily_constructor_validates() {
+        assert!(DumpKind::daily("2026-05-10").is_ok());
+        assert!(DumpKind::daily("not-a-date").is_err());
+        assert!(DumpKind::daily("2026/05/10").is_err());
     }
 
     proptest! {

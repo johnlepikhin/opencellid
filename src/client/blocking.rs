@@ -5,23 +5,27 @@ use std::sync::Arc;
 
 use tracing::{debug, debug_span};
 
-use crate::client::{ClientConfig, MAX_RESPONSE_BYTES, MAX_UPLOAD_BYTES};
+use crate::client::{
+    ClientConfig, DOWNLOAD_SNIFF_BYTES, DUMP_READ_BUF_BYTES, MAX_MEASUREMENTS_PER_UPLOAD,
+    MAX_RESPONSE_BYTES, MAX_UPLOAD_BYTES,
+};
 use crate::error::{Error, ParseError, Result};
 #[cfg(feature = "csv")]
 use crate::internal::endpoint::add_get_in_area_params;
 use crate::internal::endpoint::{
-    Endpoint, add_cell_get_params, add_get_in_area_size_params, add_measurement_params, build_url,
-    prepare_upload,
+    Endpoint, add_cell_get_params, add_dump_params, add_get_in_area_size_params,
+    add_measurement_params, build_url, build_url_with_token, prepare_upload,
 };
-use crate::internal::parse::{check_upload_response, finalize_response_body, parse_json};
+use crate::internal::parse::{
+    check_upload_response, finalize_response_body, parse_diff_listing, parse_json,
+    validate_dump_head,
+};
 use crate::internal::tracing::redact_api_key;
 #[cfg(feature = "csv")]
 use crate::params::GetCellsInAreaParams;
 use crate::params::AreaQuery;
-use crate::types::{Cell, CellCount, CellKey, MeasurementsPayload};
+use crate::types::{Cell, CellCount, CellKey, DumpKind, DumpListing, MeasurementsPayload};
 
-/// See `crate::client::async_client::MAX_MEASUREMENTS_PER_UPLOAD`.
-const MAX_MEASUREMENTS_PER_UPLOAD: usize = 8_000;
 
 #[derive(Debug)]
 struct Inner {
@@ -193,6 +197,154 @@ impl BlockingClient {
     fn get_json<T: for<'de> serde::Deserialize<'de>>(&self, url: url::Url) -> Result<T> {
         let body = self.get_text(url)?;
         parse_json(&body)
+    }
+
+    /// Stream a gzipped CSV dump to `writer`. See [`crate::Client::download_dump`]
+    /// for the full contract.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`crate::Client::download_dump`].
+    pub fn download_dump<W: std::io::Write>(
+        &self,
+        kind: DumpKind,
+        writer: &mut W,
+    ) -> Result<u64> {
+        let _span = debug_span!(
+            "opencellid.download_dump",
+            kind = dump_kind_tag(&kind),
+            bytes = tracing::field::Empty,
+        )
+        .entered();
+        let mut url = build_url_with_token(
+            &self.inner.config.base_url,
+            Endpoint::Downloads,
+            &self.inner.config.api_key,
+        )?;
+        add_dump_params(&mut url, &kind)?;
+        debug!(url = %redact_api_key(&url), "GET dump");
+
+        let mut resp = self
+            .inner
+            .http
+            .get(url)
+            .timeout(self.inner.config.download_timeout)
+            .send()?;
+        let max_dump_bytes = self.inner.config.max_dump_bytes;
+        if let Some(len) = resp.content_length() {
+            if len > max_dump_bytes {
+                return Err(Error::Parse(ParseError::new(format!(
+                    "dump body advertised {len} bytes, exceeds {max_dump_bytes} limit"
+                ))));
+            }
+        }
+
+        let status = resp.status();
+        let mut head = vec![0u8; DOWNLOAD_SNIFF_BYTES];
+        let n = fill_buf_best_effort(&mut resp, &mut head)?;
+        head.truncate(n);
+        validate_dump_head(status, &head)?;
+
+        writer
+            .write_all(&head)
+            .map_err(|e| Error::Parse(ParseError::with_source("write dump body", e)))?;
+        let mut total = head.len() as u64;
+        let mut buf = [0u8; DUMP_READ_BUF_BYTES];
+        loop {
+            let read = resp
+                .read(&mut buf)
+                .map_err(|e| Error::Parse(ParseError::with_source("read dump body", e)))?;
+            if read == 0 {
+                break;
+            }
+            if total + read as u64 > max_dump_bytes {
+                return Err(Error::Parse(ParseError::new(format!(
+                    "dump body exceeded {max_dump_bytes} byte limit"
+                ))));
+            }
+            writer
+                .write_all(&buf[..read])
+                .map_err(|e| Error::Parse(ParseError::with_source("write dump body", e)))?;
+            total += read as u64;
+        }
+        writer
+            .flush()
+            .map_err(|e| Error::Parse(ParseError::with_source("flush dump body", e)))?;
+        tracing::Span::current().record("bytes", total);
+        tracing::trace!(bytes = total, "dump streamed");
+        Ok(total)
+    }
+
+    /// See [`crate::Client::download_dump_to_path`].
+    pub fn download_dump_to_path(
+        &self,
+        kind: DumpKind,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<u64> {
+        let final_path = path.as_ref().to_path_buf();
+        let mut part_os = final_path.as_os_str().to_owned();
+        part_os.push(".part");
+        let part_path = std::path::PathBuf::from(part_os);
+
+        let mut file = std::fs::File::create(&part_path)
+            .map_err(|e| Error::Parse(ParseError::with_source("create dump file", e)))?;
+        match self.download_dump(kind, &mut file) {
+            Ok(n) => {
+                drop(file);
+                std::fs::rename(&part_path, &final_path).map_err(|e| {
+                    Error::Parse(ParseError::with_source("rename dump file", e))
+                })?;
+                Ok(n)
+            }
+            Err(e) => {
+                drop(file);
+                if let Err(rm_err) = std::fs::remove_file(&part_path) {
+                    tracing::warn!(
+                        error = %rm_err,
+                        path = %part_path.display(),
+                        "failed to remove partial dump"
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// See [`crate::Client::list_daily_diffs`].
+    pub fn list_daily_diffs(&self) -> Result<Vec<DumpListing>> {
+        let _span = debug_span!("opencellid.list_daily_diffs").entered();
+        let url = build_url_with_token(
+            &self.inner.config.base_url,
+            Endpoint::DownloadsList,
+            &self.inner.config.api_key,
+        )?;
+        let html = self.get_text(url)?;
+        Ok(parse_diff_listing(&html))
+    }
+}
+
+/// Best-effort fill of `buf` from `reader`. Stops at EOF or when `buf` is full;
+/// returns the number of bytes actually read (≤ `buf.len()`).
+fn fill_buf_best_effort<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .map_err(|e| Error::Parse(ParseError::with_source("read dump head", e)))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// Stable string tag for tracing spans — `world | mcc | diff`.
+fn dump_kind_tag(kind: &DumpKind) -> &'static str {
+    match kind {
+        DumpKind::World => "world",
+        DumpKind::Country(_) => "mcc",
+        DumpKind::Daily { .. } => "diff",
     }
 }
 

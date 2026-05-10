@@ -7,6 +7,53 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-05-10
+
+### Added
+
+- CSV-dump downloads from `/ocid/downloads`:
+  - `Client::download_dump` / `BlockingClient::download_dump` — stream the
+    gzipped dump to any `AsyncWrite` / `Write`.
+  - `Client::download_dump_to_path` / `BlockingClient::download_dump_to_path`
+    — atomic write through a `*.part` sidecar (with cleanup-on-error logged
+    at `warn`).
+  - `Client::list_daily_diffs` / `BlockingClient::list_daily_diffs` —
+    enumerate daily-differential dumps advertised on `/downloads.php`.
+- Public types: `DumpKind` (`World`, `Country(Mcc)`, `Daily { date_utc }`),
+  `DumpRow`, `DumpListing`. All `#[non_exhaustive]`.
+- `DumpKind::daily(&str) -> Result<Self>` — validating constructor.
+- `parse_dump_csv<R: Read>` — iterator over `DumpRow` (under `csv` feature),
+  with `# Examples` doctest.
+- `ClientBuilder::download_timeout` — separate per-request timeout for
+  downloads (default 1 hour). The regular `timeout` (30 s default) was too
+  short for streaming the world export.
+- `ClientBuilder::max_dump_bytes` — override the 5 GiB defensive ceiling.
+- Tracing redaction now also covers the `token` query parameter (used by the
+  download endpoints), in addition to `key`. Dump spans now include `kind`
+  (`world | mcc | diff`) and a recorded `bytes` count on success.
+- Example: `examples/download_dump.rs`.
+
+### Changed
+
+- Async `tokio` dependency now also enables the `fs` and `io-util` features
+  (needed for `download_dump_to_path` and `AsyncWriteExt`).
+- `DumpRow` is now gated on the `csv` feature (the type is only useful with
+  the parser).
+- `DumpRow` field names align with the rest of the crate via serde aliasing:
+  `mnc` (← `net`), `lac` (← `area`), `cell_id` (← `cell`).
+- `DumpRow.unit` is now `Option<u16>` instead of `Option<i32>` to match
+  `Measurement.psc/pci`.
+- `DumpKind::Country(mcc)` validates that `mcc ∈ 200..=999` (ITU range).
+- `download_dump` and friends now share `validate_dump_head` between the
+  async and blocking clients.
+
+### Notes
+
+- OpenCellID enforces **two downloads per file per token per day**. The
+  library does not retry on `RATE_LIMITED`; the caller decides.
+- Dumps are streamed gzipped on the wire — decompress with `flate2`,
+  `gunzip`, or similar before piping the bytes through `parse_dump_csv`.
+
 ## [0.1.0] — 2026-05-10
 
 Initial release.
@@ -37,5 +84,6 @@ Initial release.
 - Property-based tests (`proptest`) for `Bbox` invariants.
 - Examples: `examples/get_cell.rs`, `examples/get_cell_blocking.rs`.
 
-[Unreleased]: https://github.com/johnlepikhin/opencellid/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/johnlepikhin/opencellid/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/johnlepikhin/opencellid/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/johnlepikhin/opencellid/releases/tag/v0.1.0

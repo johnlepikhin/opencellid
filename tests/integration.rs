@@ -3,8 +3,8 @@
 #![cfg(feature = "async")]
 
 use opencellid::{
-    ApiErrorCode, AreaQuery, Bbox, CellKey, Client, ClientBuilder, Error, GetCellsInAreaParams,
-    Measurement, Radio,
+    ApiErrorCode, AreaQuery, Bbox, CellKey, Client, ClientBuilder, DumpKind, Error,
+    GetCellsInAreaParams, Measurement, Radio,
 };
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -206,6 +206,262 @@ async fn upload_response_strict_ok_check() {
         Error::Parse(_) => {}
         other => panic!("expected Parse error, got {other:?}"),
     }
+}
+
+// ----- Dump downloads -----
+
+fn gzip_payload(content: &[u8]) -> Vec<u8> {
+    // Construct a valid (but tiny) gzip stream so detect_download_error sees
+    // the magic bytes and we exercise the streaming path. We don't actually
+    // need the bytes to decompress to anything meaningful.
+    let mut v = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF];
+    v.extend_from_slice(content);
+    v
+}
+
+#[tokio::test]
+async fn download_dump_streams_gzip_to_writer() {
+    let server = MockServer::start().await;
+    let body = gzip_payload(b"some-fake-gzip-payload");
+    let body_len = body.len();
+
+    Mock::given(method("GET"))
+        .and(path("/ocid/downloads"))
+        .and(query_param("token", "test_key"))
+        .and(query_param("type", "full"))
+        .and(query_param("file", "cell_towers.csv.gz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body)
+                .insert_header("Content-Type", "application/gzip"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut sink: Vec<u8> = Vec::new();
+    let n = client(&server)
+        .download_dump(DumpKind::World, &mut sink)
+        .await
+        .expect("download ok");
+    assert_eq!(n, body_len as u64);
+    assert!(sink.starts_with(&[0x1F, 0x8B]));
+}
+
+#[tokio::test]
+async fn download_dump_invalid_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ocid/downloads"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"status":"error","message":"INVALID_TOKEN"}"#,
+        ))
+        .mount(&server)
+        .await;
+    let mut sink: Vec<u8> = Vec::new();
+    let err = client(&server)
+        .download_dump(DumpKind::World, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Api { code: ApiErrorCode::InvalidApiKey, .. }));
+    assert!(sink.is_empty());
+}
+
+#[tokio::test]
+async fn download_dump_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ocid/downloads"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"status":"error","message":"RATE_LIMITED"}"#,
+        ))
+        .mount(&server)
+        .await;
+    let mut sink: Vec<u8> = Vec::new();
+    let err = client(&server)
+        .download_dump(DumpKind::Country(437), &mut sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Api { code: ApiErrorCode::TooManyRequests, .. }));
+}
+
+#[tokio::test]
+async fn download_dump_rejects_non_gzip_non_json_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ocid/downloads"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("plain text"))
+        .mount(&server)
+        .await;
+    let mut sink: Vec<u8> = Vec::new();
+    let err = client(&server)
+        .download_dump(DumpKind::World, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Parse(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn download_dump_rejects_invalid_daily_date() {
+    let server = MockServer::start().await;
+    let mut sink: Vec<u8> = Vec::new();
+    // No mock needed — should fail before any HTTP call.
+    let err = client(&server)
+        .download_dump(DumpKind::Daily { date_utc: "not-a-date".into() }, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn list_daily_diffs_parses_html() {
+    let server = MockServer::start().await;
+    let html = r#"
+        <html><body>
+            <a href="?token=X&type=diff&file=OCID-diff-cell-export-2026-05-09-T000000.csv.gz">9</a>
+            <a href="?token=X&type=diff&file=OCID-diff-cell-export-2026-05-10-T000000.csv.gz">10</a>
+        </body></html>
+    "#;
+    Mock::given(method("GET"))
+        .and(path("/downloads.php"))
+        .and(query_param("token", "test_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+    let listings = client(&server).list_daily_diffs().await.unwrap();
+    assert_eq!(listings.len(), 2);
+    assert_eq!(listings[0].date_utc, "2026-05-09");
+    assert_eq!(
+        listings[1].filename,
+        "OCID-diff-cell-export-2026-05-10-T000000.csv.gz"
+    );
+}
+
+#[tokio::test]
+async fn download_dump_to_path_atomic_write() {
+    use std::path::PathBuf;
+    let server = MockServer::start().await;
+    let body = gzip_payload(b"payload");
+    Mock::given(method("GET"))
+        .and(path("/ocid/downloads"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body)
+                .insert_header("Content-Type", "application/gzip"),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = std::env::temp_dir().join(format!(
+        "opencellid-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let final_path: PathBuf = dir.join("dump.csv.gz");
+    let part_path: PathBuf = dir.join("dump.csv.gz.part");
+    let _ = std::fs::remove_file(&final_path);
+    let _ = std::fs::remove_file(&part_path);
+
+    let n = client(&server)
+        .download_dump_to_path(DumpKind::World, &final_path)
+        .await
+        .expect("download ok");
+    assert!(n > 0);
+    assert!(final_path.exists(), "final file missing");
+    assert!(!part_path.exists(), ".part still present after success");
+
+    let _ = std::fs::remove_file(&final_path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[tokio::test]
+async fn download_dump_to_path_cleans_up_on_error() {
+    use std::path::PathBuf;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ocid/downloads"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"status":"error","message":"INVALID_TOKEN"}"#,
+        ))
+        .mount(&server)
+        .await;
+    let dir = std::env::temp_dir().join(format!(
+        "opencellid-test-cleanup-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let final_path: PathBuf = dir.join("dump.csv.gz");
+    let part_path: PathBuf = dir.join("dump.csv.gz.part");
+    let _ = std::fs::remove_file(&final_path);
+    let _ = std::fs::remove_file(&part_path);
+
+    let err = client(&server)
+        .download_dump_to_path(DumpKind::World, &final_path)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Api { code: ApiErrorCode::InvalidApiKey, .. }));
+    assert!(!final_path.exists(), "final file created on error");
+    assert!(!part_path.exists(), ".part not cleaned up");
+
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_download_dump_streams_gzip() {
+    use opencellid::BlockingClient;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+    let body = gzip_payload(b"some-fake-gzip-payload");
+    let body_len = body.len();
+    rt.block_on(
+        Mock::given(method("GET"))
+            .and(path("/ocid/downloads"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body)
+                    .insert_header("Content-Type", "application/gzip"),
+            )
+            .mount(&server),
+    );
+    let client: BlockingClient = ClientBuilder::new()
+        .api_key("test_key")
+        .base_url(format!("{}/", server.uri()))
+        .unwrap()
+        .build_blocking()
+        .unwrap();
+    let mut sink: Vec<u8> = Vec::new();
+    let n = client
+        .download_dump(DumpKind::Country(437), &mut sink)
+        .expect("blocking download ok");
+    assert_eq!(n, body_len as u64);
+    assert!(sink.starts_with(&[0x1F, 0x8B]));
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_download_dump_invalid_token() {
+    use opencellid::BlockingClient;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+    rt.block_on(
+        Mock::given(method("GET"))
+            .and(path("/ocid/downloads"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"status":"error","message":"INVALID_TOKEN"}"#,
+            ))
+            .mount(&server),
+    );
+    let client: BlockingClient = ClientBuilder::new()
+        .api_key("test_key")
+        .base_url(format!("{}/", server.uri()))
+        .unwrap()
+        .build_blocking()
+        .unwrap();
+    let mut sink: Vec<u8> = Vec::new();
+    let err = client
+        .download_dump(DumpKind::World, &mut sink)
+        .unwrap_err();
+    assert!(matches!(err, Error::Api { code: ApiErrorCode::InvalidApiKey, .. }));
 }
 
 #[cfg(feature = "blocking")]

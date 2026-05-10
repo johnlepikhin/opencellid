@@ -5,6 +5,9 @@ use serde::Deserialize;
 use crate::error::{ApiErrorCode, Error, ParseError, Result, truncate_for_diagnostic};
 #[cfg(feature = "csv")]
 use crate::types::Cell;
+use crate::types::DumpListing;
+#[cfg(feature = "csv")]
+use crate::types::DumpRow;
 
 /// JSON error envelope returned by OpenCellID on failure.
 ///
@@ -94,8 +97,158 @@ pub(crate) fn check_http_status(status: reqwest::StatusCode, body: &str) -> Resu
     Err(Error::Api { code, message })
 }
 
+/// gzip file-format magic — first two bytes of every gzip stream.
+pub(crate) const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+
 /// Wire-format success markers returned by the upload endpoints.
 const UPLOAD_OK_CSV: &str = "0,OK";
+
+/// JSON error envelope returned by `/ocid/downloads` on failure.
+///
+/// Differs from the API `ApiError` envelope: this one uses `status` /
+/// `message` instead of `err` / `msg`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadEnvelope {
+    status: String,
+    message: String,
+}
+
+/// Inspect the head of a download response. If it does not begin with the gzip
+/// magic and parses as a download error envelope, return the mapped
+/// [`Error::Api`]. Returns `None` when `prefix` looks like a real gzip stream
+/// — the caller should then continue streaming bytes through to the writer.
+pub(crate) fn detect_download_error(prefix: &[u8]) -> Option<Error> {
+    if prefix.starts_with(&GZIP_MAGIC) {
+        return None;
+    }
+    let text = match std::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(_) => {
+            tracing::trace!("download head is not valid UTF-8 — treating as opaque");
+            return None;
+        }
+    };
+    let env: DownloadEnvelope = match serde_json::from_str(text.trim()) {
+        Ok(e) => e,
+        Err(_) => {
+            tracing::trace!("download head is not a known JSON envelope");
+            return None;
+        }
+    };
+    if env.status != "error" {
+        tracing::trace!(status = %env.status, "download envelope status != error");
+        return None;
+    }
+    let code = match env.message.as_str() {
+        "INVALID_TOKEN" => ApiErrorCode::InvalidApiKey,
+        "RATE_LIMITED" => ApiErrorCode::TooManyRequests,
+        _ => ApiErrorCode::Unknown(0),
+    };
+    Some(Error::Api {
+        code,
+        message: truncate_for_diagnostic(&env.message),
+    })
+}
+
+/// Common validation of the head of a dump response. Performed identically by
+/// both the async and the blocking client to avoid drift.
+///
+/// - If the head matches the OpenCellID download error envelope, returns
+///   that mapped [`Error::Api`].
+/// - Otherwise, if the HTTP status indicates failure, returns it via
+///   [`check_http_status`] using the head as the message body.
+/// - Otherwise, if the head does not start with the gzip magic, returns
+///   [`Error::Parse`].
+/// - Otherwise, returns `Ok(())` and the caller should stream the rest.
+pub(crate) fn validate_dump_head(status: reqwest::StatusCode, head: &[u8]) -> Result<()> {
+    if let Some(api_err) = detect_download_error(head) {
+        return Err(api_err);
+    }
+    if !status.is_success() {
+        let body = String::from_utf8_lossy(head);
+        check_http_status(status, body.as_ref())?;
+    }
+    if !head.starts_with(&GZIP_MAGIC) {
+        return Err(Error::Parse(ParseError::new(format!(
+            "expected gzip stream, got: {}",
+            truncate_for_diagnostic(&String::from_utf8_lossy(head))
+        ))));
+    }
+    Ok(())
+}
+
+/// Extract every `OCID-diff-cell-export-YYYY-MM-DD-T000000.csv.gz` mention
+/// from the HTML body of `/downloads.php` into a deduplicated, sorted list.
+pub(crate) fn parse_diff_listing(html: &str) -> Vec<DumpListing> {
+    use std::collections::BTreeSet;
+
+    const PREFIX: &str = "OCID-diff-cell-export-";
+    const SUFFIX: &str = "-T000000.csv.gz";
+    /// `YYYY-MM-DD` has fixed length 10.
+    const DATE_LEN: usize = 10;
+
+    let dates: BTreeSet<&str> = html
+        .match_indices(PREFIX)
+        .filter_map(|(start, _)| {
+            let date_start = start + PREFIX.len();
+            let date_end = date_start + DATE_LEN;
+            let date = html.get(date_start..date_end)?;
+            if !crate::types::is_iso_date(date) {
+                return None;
+            }
+            let suffix_end = date_end + SUFFIX.len();
+            html.get(date_end..suffix_end).filter(|s| *s == SUFFIX)?;
+            Some(date)
+        })
+        .collect();
+
+    dates
+        .into_iter()
+        .map(|date_utc| DumpListing {
+            filename: format!("{PREFIX}{date_utc}{SUFFIX}"),
+            date_utc: date_utc.to_string(),
+        })
+        .collect()
+}
+
+/// Iterator over rows of a downloaded (already-decompressed) dump CSV.
+///
+/// Header is required; rows must match the standard OpenCellID dump layout
+/// (`radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,
+/// updated,averageSignal`). See [`crate::DumpRow`].
+///
+/// # Errors
+///
+/// Each iteration returns [`crate::Error::Parse`] when a row fails to decode
+/// (e.g. malformed numeric column). The iterator continues after an error so
+/// callers can choose to stop or skip. Pass an already-decompressed reader —
+/// the dump is gzipped on the wire, this function does **not** decompress.
+///
+/// # Examples
+///
+/// ```no_run
+/// # #[cfg(feature = "csv")]
+/// # fn run() -> opencellid::Result<()> {
+/// use std::fs::File;
+/// // `flate2::read::GzDecoder` is recommended; any `Read` works.
+/// let f = File::open("cell_towers.csv.gz")
+///     .map_err(|_| opencellid::Error::MissingConfig("dump file"))?;
+/// // let f = flate2::read::GzDecoder::new(f);
+/// for row in opencellid::parse_dump_csv(f) {
+///     let _ = row?;
+/// }
+/// # Ok(()) }
+/// ```
+#[cfg(feature = "csv")]
+pub fn parse_dump_csv<R: std::io::Read>(reader: R) -> impl Iterator<Item = Result<DumpRow>> {
+    let rdr = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(false)
+        .from_reader(reader);
+    rdr.into_deserialize::<DumpRow>()
+        .map(|r| r.map_err(|e| Error::Parse(ParseError::with_source("dump csv row", e))))
+}
 
 /// Validate the body of an upload response.
 ///
@@ -304,6 +457,94 @@ mod tests {
         match r.unwrap_err() {
             Error::Api { code, .. } => assert_eq!(code, ApiErrorCode::InvalidApiKey),
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn detect_download_error_passes_through_gzip() {
+        let bytes = b"\x1F\x8Bsomething";
+        assert!(detect_download_error(bytes).is_none());
+    }
+
+    #[test]
+    fn detect_download_error_invalid_token() {
+        let body = br#"{"status":"error","message":"INVALID_TOKEN"}"#;
+        match detect_download_error(body) {
+            Some(Error::Api { code, .. }) => assert_eq!(code, ApiErrorCode::InvalidApiKey),
+            other => panic!("expected Api error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detect_download_error_rate_limited() {
+        let body = br#"{"status":"error","message":"RATE_LIMITED"}"#;
+        match detect_download_error(body) {
+            Some(Error::Api { code, .. }) => assert_eq!(code, ApiErrorCode::TooManyRequests),
+            other => panic!("expected Api error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detect_download_error_unknown_message() {
+        let body = br#"{"status":"error","message":"WAT"}"#;
+        match detect_download_error(body) {
+            Some(Error::Api { code, message }) => {
+                assert_eq!(code, ApiErrorCode::Unknown(0));
+                assert_eq!(message, "WAT");
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detect_download_error_returns_none_for_unknown_text() {
+        assert!(detect_download_error(b"random non-json text").is_none());
+    }
+
+    #[test]
+    fn parse_diff_listing_dedups_and_sorts() {
+        let html = r#"
+            <html><body>
+                <a href="?token=X&type=diff&file=OCID-diff-cell-export-2026-05-09-T000000.csv.gz">9</a>
+                <a href="?token=X&type=diff&file=OCID-diff-cell-export-2026-05-10-T000000.csv.gz">10</a>
+                <a href="?token=X&type=diff&file=OCID-diff-cell-export-2026-05-09-T000000.csv.gz">9 again</a>
+                <a href="cell_towers.csv.gz">noise</a>
+                garbage OCID-diff-cell-export-NOT-A-DATE-T000000.csv.gz garbage
+            </body></html>
+        "#;
+        let listings = parse_diff_listing(html);
+        let dates: Vec<&str> = listings.iter().map(|l| l.date_utc.as_str()).collect();
+        assert_eq!(dates, vec!["2026-05-09", "2026-05-10"]);
+        assert_eq!(
+            listings[0].filename,
+            "OCID-diff-cell-export-2026-05-09-T000000.csv.gz"
+        );
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn parse_dump_csv_yields_rows() {
+        let body = "radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal\n\
+                    LTE,250,1,7,42,127,37.6,55.7,1000,12,1,1700000000,1700001000,-95\n\
+                    GSM,262,2,801,86355,,13.2,52.5,902,1,1,1700000000,1700001000,0\n";
+        let rows: Vec<_> = parse_dump_csv(body.as_bytes())
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cell_id, 42);
+        assert_eq!(rows[1].unit, None);
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn parse_dump_csv_propagates_row_error() {
+        // Non-numeric `mcc` value — first row decodes as Err, iterator continues.
+        let body = "radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal\n\
+                    LTE,not_a_number,1,7,42,,37.6,55.7,1000,12,1,1700000000,1700001000,0\n";
+        let mut iter = parse_dump_csv(body.as_bytes());
+        match iter.next() {
+            Some(Err(Error::Parse(_))) => {}
+            other => panic!("expected Err(Parse), got {other:?}"),
         }
     }
 }

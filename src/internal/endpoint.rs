@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::params::AreaQuery;
 #[cfg(feature = "csv")]
 use crate::params::GetCellsInAreaParams;
-use crate::types::{CellKey, Measurement};
+use crate::types::{CellKey, DumpKind, Measurement};
 
 /// One of the public OpenCellID endpoints used by this client.
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +21,8 @@ pub(crate) enum Endpoint {
     MeasureUploadCsv,
     MeasureUploadJson,
     MeasureUploadClf,
+    Downloads,
+    DownloadsList,
 }
 
 /// Wire-format hint for an upload endpoint.
@@ -41,6 +43,8 @@ impl Endpoint {
             Self::MeasureUploadCsv => "measure/uploadCsv",
             Self::MeasureUploadJson => "measure/uploadJson",
             Self::MeasureUploadClf => "measure/uploadClf",
+            Self::Downloads => "ocid/downloads",
+            Self::DownloadsList => "downloads.php",
         }
     }
 
@@ -62,6 +66,35 @@ pub(crate) fn build_url(base_url: &Url, endpoint: Endpoint, api_key: &str) -> Re
     let mut url = base_url.join(endpoint.path())?;
     url.query_pairs_mut().append_pair("key", api_key);
     Ok(url)
+}
+
+/// Like [`build_url`] but attaches the secret as `token=` instead of `key=`.
+///
+/// Used for `/ocid/downloads` and `/downloads.php`, which on the server side
+/// expect `?token=` while the rest of the API expects `?key=`.
+pub(crate) fn build_url_with_token(
+    base_url: &Url,
+    endpoint: Endpoint,
+    token: &str,
+) -> Result<Url> {
+    let mut url = base_url.join(endpoint.path())?;
+    url.query_pairs_mut().append_pair("token", token);
+    Ok(url)
+}
+
+/// Append `type=` and `file=` query params for `/ocid/downloads` derived from a
+/// [`DumpKind`].
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] when the kind cannot produce a valid file
+/// name (e.g. `Daily` with a malformed date).
+pub(crate) fn add_dump_params(url: &mut Url, kind: &DumpKind) -> Result<()> {
+    let (kind_str, file) = kind.type_and_file()?;
+    let mut q = url.query_pairs_mut();
+    q.append_pair("type", kind_str);
+    q.append_pair("file", &file);
+    Ok(())
 }
 
 /// Append `cell/get` parameters from a [`CellKey`].

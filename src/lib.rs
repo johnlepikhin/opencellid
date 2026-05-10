@@ -59,7 +59,17 @@ pub(crate) mod internal;
 pub use client::ClientBuilder;
 pub use error::{ApiErrorCode, Error, ParseError, Result, TransportError, UrlError};
 pub use params::{AreaQuery, GetCellsInAreaParams};
-pub use types::{Bbox, Cell, CellCount, CellKey, Measurement, MeasurementsPayload, Radio};
+pub use types::{
+    Bbox, Cell, CellCount, CellKey, DumpKind, DumpListing, Measurement, MeasurementsPayload, Radio,
+};
+
+#[cfg(feature = "csv")]
+#[cfg_attr(docsrs, doc(cfg(feature = "csv")))]
+pub use internal::parse::parse_dump_csv;
+
+#[cfg(feature = "csv")]
+#[cfg_attr(docsrs, doc(cfg(feature = "csv")))]
+pub use types::DumpRow;
 
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
